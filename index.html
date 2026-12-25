@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Carto STM</title>
+<!-- Icône écran d'accueil (iPhone et Android) -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icone-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Carto STM">
+<meta name="theme-color" content="#009ee0">
+<!-- Leaflet (carte) -->
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root { --bleu: #009ee0; --fond: #fff; --texte: #1a1a1a; --gris: #6b6b6b; --ligne: #e3e3e3; }
+  html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; color: var(--texte); }
+  #carte { position: absolute; inset: 0; }
+
+  /* Boutons flottants à droite */
+  .boutons { position: absolute; right: 12px; top: calc(12px + env(safe-area-inset-top)); z-index: 1000;
+             display: flex; flex-direction: column; gap: 8px; }
+  .boutons button { width: 46px; height: 46px; border-radius: 50%; border: none; background: var(--fond);
+                    box-shadow: 0 2px 8px rgba(0,0,0,.25); font-size: 20px; cursor: pointer; }
+
+  /* Message d'état (bas de l'écran) */
+  #etat { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(20px + env(safe-area-inset-bottom));
+          z-index: 900; background: rgba(0,0,0,.75); color: #fff; padding: 6px 12px; border-radius: 6px; font-size: 14px; }
+  #etat:empty { display: none; }
+
+  /* Fiche du bas : arrêt sélectionné ou arrêts récents */
+  #fiche { position: absolute; left: 0; right: 0; bottom: 0; z-index: 1100; background: var(--fond);
+           border-radius: 14px 14px 0 0; box-shadow: 0 -2px 12px rgba(0,0,0,.2);
+           max-height: 60%; overflow-y: auto; padding: 14px 16px calc(16px + env(safe-area-inset-bottom));
+           display: none; }
+  #fiche.ouverte { display: block; }
+  #fiche h2 { font-size: 18px; margin: 0 36px 2px 0; }
+  .sous-titre { color: var(--gris); font-size: 13px; margin-bottom: 10px; }
+  .fermer { position: absolute; right: 12px; top: 10px; border: none; background: none; font-size: 22px; cursor: pointer; color: var(--gris); }
+
+  /* Une ligne de bus dans la fiche */
+  .ligne { border-top: 1px solid var(--ligne); padding: 10px 0; }
+  .ligne-tete { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .pastille { background: var(--bleu); color: #fff; border-radius: 4px; padding: 2px 7px; font-weight: 700; min-width: 28px; text-align: center; }
+  .departs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .depart { background: #f1f1f1; border-radius: 6px; padding: 4px 9px; font-size: 15px; }
+  .depart.reel { background: #e3f4fc; font-weight: 600; }
+  .depart.reel::after { content: " ●"; color: #2bb24c; font-size: 10px; vertical-align: middle; }
+  .info { color: var(--gris); font-size: 13px; margin-top: 4px; }
+  a.stm { color: var(--bleu); font-size: 14px; }
+
+  /* Liste des récents */
+  .recent { border-top: 1px solid var(--ligne); padding: 10px 0; cursor: pointer; }
+  .recent small { color: var(--gris); }
+</style>
+</head>
+<body>
+<div id="carte"></div>
+
+<div class="boutons">
+  <button id="btn-moi" title="Ma position">📍</button>
+  <button id="btn-recents" title="Arrêts récents">🕘</button>
+</div>
+
+<div id="etat">Chargement des arrêts…</div>
+<div id="fiche"></div>
+
+<script>
+// ===================== Réglages =====================
+const RELAIS = "/api/stm";                    // fonction Netlify (même domaine : pas de CORS)
+const ZOOM_BUS = 15;                          // zoom minimal pour afficher les arrêts de bus
+const ZOOM_METRO = 11;                        // zoom minimal pour afficher les stations de métro
+const RAFRAICHIR_MS = 30000;                  // rafraîchissement du temps réel (comme le site STM)
+const DUREE_RECENTS_MS = 60 * 60 * 1000;      // arrêts récents gardés 1 heure
+const NOMS_DIR = { N: "Nord", S: "Sud", E: "Est", W: "Ouest" };
+const URL_BUS = c => `https://www.stm.info/horaires-et-trajets/bus/${c}`;
+const URL_METRO = s => `https://www.stm.info/horaires-et-trajets/metro-${s}`;
+
+// ===================== Carte =====================
+const carte = L.map("carte", { preferCanvas: true, zoomControl: false })
+  .setView([45.5236, -73.5985], 15);          // départ : Mile-End
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "© OpenStreetMap · Données STM"
+}).addTo(carte);
+const couche = L.layerGroup().addTo(carte);
+
+const etat = document.getElementById("etat");
+const fiche = document.getElementById("fiche");
+let arrets = [];          // tous les arrêts et stations (arrets.json)
+let parCode = {};         // code d'arrêt -> arrêt, pour les récents
+let minuterie = null;     // rafraîchissement de la fiche ouverte
+let positionMoi = null;   // marqueur de ma position
+
+// Échappe le texte avant de l'insérer dans la page
+const esc = t => String(t).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ===================== Affichage des points visibles =====================
+function afficher() {
+  couche.clearLayers();
+  const z = carte.getZoom();
+  etat.textContent = z < ZOOM_BUS && arrets.length ? "Zoomez pour voir les arrêts de bus" : "";
+  const zone = carte.getBounds().pad(0.2);
+  for (const a of arrets) {
+    if (!zone.contains([a.y, a.x])) continue;
+    if (a.m) {
+      if (z < ZOOM_METRO) continue;
+      L.circleMarker([a.y, a.x], { radius: 9, color: "#fff", weight: 3, fillColor: "#1a1a1a", fillOpacity: 1 })
+        .on("click", () => ouvrirMetro(a)).addTo(couche);
+    } else if (z >= ZOOM_BUS) {
+      L.circleMarker([a.y, a.x], { radius: 8, color: "#fff", weight: 2, fillColor: "#009ee0", fillOpacity: 1 })
+        .on("click", () => ouvrirArret(a)).addTo(couche);
+    }
+  }
+}
+carte.on("moveend", afficher);
+
+// ===================== Fiche d'un arrêt de bus =====================
+function ouvrirArret(a) {
+  memoriserRecent(a.c);
+  arreterRafraichissement();
+  fiche.innerHTML = `
+    <button class="fermer" aria-label="Fermer">✕</button>
+    <h2>${esc(a.n)}</h2>
+    <div class="sous-titre">Arrêt ${a.c} · <a class="stm" href="${URL_BUS(a.c)}" target="_blank" rel="noopener">Page STM ↗</a></div>
+    ${a.l.map(([ligne, dir]) => `
+      <div class="ligne" data-ligne="${esc(ligne)}" data-dir="${esc(dir)}">
+        <div class="ligne-tete"><span class="pastille">${esc(ligne)}</span> ${NOMS_DIR[dir] || dir}</div>
+        <div class="departs"><span class="info">Chargement…</span></div>
+      </div>`).join("")}`;
+  fiche.classList.add("ouverte");
+  fiche.querySelector(".fermer").onclick = fermerFiche;
+
+  // Charge le temps réel de chaque ligne, puis rafraîchit toutes les 30 s
+  const charger = () => fiche.querySelectorAll(".ligne").forEach(chargerDeparts);
+  charger();
+  minuterie = setInterval(charger, RAFRAICHIR_MS);
+}
+
+// Interroge le relais pour une ligne/direction et affiche les prochains départs
+async function chargerDeparts(bloc) {
+  const zone = bloc.querySelector(".departs");
+  const code = fiche.querySelector(".sous-titre").textContent.match(/\d{5}/)[0];
+  const url = `${RELAIS}?type=departs&ligne=${bloc.dataset.ligne}&dir=${bloc.dataset.dir}&arret=${code}`;
+  try {
+    const rep = await fetch(url);
+    if (!rep.ok) throw new Error(rep.status);
+    const departs = lireDeparts(await rep.text());
+    zone.innerHTML = departs.length
+      ? departs.map(d => `<span class="depart ${d.reel ? "reel" : ""}" title="${esc(d.note)}">${esc(d.heure)}</span>`).join("")
+        + (departs[0].note ? `<div class="info" style="width:100%">${esc(departs[0].note)}</div>` : "")
+      : `<span class="info">Aucun passage à venir</span>`;
+  } catch (e) {
+    // Relais ou STM indisponible : repli sur la page STM
+    zone.innerHTML = `<span class="info">Temps réel indisponible — voir la page STM</span>`;
+  }
+}
+
+// Extrait les départs du fragment HTML renvoyé par la STM
+// Texte type : "5 min Temps réel Bus presque vide." ou "14h42 Bus presque vide. Fauteuils roulants."
+function lireDeparts(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  return [...doc.querySelectorAll("li .sr-only")].map(el => {
+    const t = el.textContent.replace(/\s+/g, " ").trim();
+    const m = t.match(/^(\d+ min|\d{1,2}h\d{2})\s*(.*)$/);
+    if (!m) return null;
+    const reel = /Temps réel/i.test(m[2]);
+    const note = m[2].replace(/Temps réel\s*/i, "").split(".")[0].trim();  // ex. "Bus presque vide"
+    return { heure: m[1], reel, note };
+  }).filter(Boolean);
+}
+
+// ===================== Fiche d'une station de métro =====================
+function ouvrirMetro(a) {
+  arreterRafraichissement();
+  fiche.innerHTML = `
+    <button class="fermer" aria-label="Fermer">✕</button>
+    <h2>${esc(a.n)}</h2>
+    <div class="sous-titre"><a class="stm" href="${URL_METRO(a.s)}" target="_blank" rel="noopener">Horaires et état du service (STM) ↗</a></div>`;
+  fiche.classList.add("ouverte");
+  fiche.querySelector(".fermer").onclick = fermerFiche;
+}
+
+function fermerFiche() {
+  arreterRafraichissement();
+  fiche.classList.remove("ouverte");
+}
+function arreterRafraichissement() {
+  if (minuterie) clearInterval(minuterie);
+  minuterie = null;
+}
+
+// ===================== Arrêts récents (1 heure, sur cet appareil) =====================
+function lireRecents() {
+  try {
+    const liste = JSON.parse(localStorage.getItem("recents") || "[]");
+    return liste.filter(r => Date.now() - r.t < DUREE_RECENTS_MS);
+  } catch { return []; }
+}
+function memoriserRecent(code) {
+  try {
+    const liste = lireRecents().filter(r => r.c !== code);
+    liste.unshift({ c: code, t: Date.now() });                 // le plus récent en premier
+    localStorage.setItem("recents", JSON.stringify(liste.slice(0, 10)));
+  } catch { /* stockage indisponible : on ignore */ }
+}
+function ouvrirRecents() {
+  arreterRafraichissement();
+  const liste = lireRecents().filter(r => parCode[r.c]);
+  fiche.innerHTML = `
+    <button class="fermer" aria-label="Fermer">✕</button>
+    <h2>Arrêts récents</h2>
+    <div class="sous-titre">Consultés dans la dernière heure</div>
+    ${liste.length ? liste.map(r => {
+      const a = parCode[r.c];
+      const lignes = a.l.map(([l, d]) => `${l} ${NOMS_DIR[d] || d}`).join(" · ");
+      return `<div class="recent" data-code="${a.c}"><strong>${esc(a.n)}</strong><br><small>${a.c} · ${esc(lignes)}</small></div>`;
+    }).join("") : `<div class="info">Aucun arrêt consulté depuis une heure.</div>`}`;
+  fiche.classList.add("ouverte");
+  fiche.querySelector(".fermer").onclick = fermerFiche;
+  fiche.querySelectorAll(".recent").forEach(el => el.onclick = () => {
+    const a = parCode[el.dataset.code];
+    carte.setView([a.y, a.x], Math.max(carte.getZoom(), 17));
+    ouvrirArret(a);
+  });
+}
+document.getElementById("btn-recents").onclick = ouvrirRecents;
+
+// ===================== Ma position =====================
+document.getElementById("btn-moi").onclick = () => carte.locate({ setView: true, maxZoom: 17 });
+carte.on("locationfound", e => {
+  if (positionMoi) positionMoi.remove();
+  positionMoi = L.circleMarker(e.latlng, { radius: 7, color: "#fff", weight: 3, fillColor: "#e8452c", fillOpacity: 1 }).addTo(carte);
+});
+carte.on("locationerror", () => { etat.textContent = "Position indisponible"; setTimeout(() => etat.textContent = "", 3000); });
+
+// ===================== Chargement initial =====================
+fetch("arrets.json")
+  .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+  .then(d => {
+    arrets = d;
+    arrets.forEach(a => { if (a.c) parCode[a.c] = a; });
+    afficher();
+  })
+  .catch(() => { etat.textContent = "Impossible de charger arrets.json"; });
+</script>
+</body>
+</html>
